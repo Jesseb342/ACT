@@ -1,3 +1,4 @@
+
 name: NxNative - Generic IPA Builder
 
 on:
@@ -173,7 +174,7 @@ jobs:
         env:
           GAME_URL: ${{ secrets.Game }}
           UPDATE_URL: ${{ secrets.Update }}
-          DLC_URL: ${{ secrets.DLC }}
+          DLC_URL: ${{ secrets.DLC_URL }}
         shell: bash
         run: |
           set -euo pipefail
@@ -211,15 +212,16 @@ jobs:
           key: ${{ runner.os }}-${{ steps.cache-key.outputs.key }}
 
       # ================================================
-      # DOWNLOAD GAME / UPDATE / DLC / KEYS
+      # DOWNLOAD GAME / UPDATE / DLC
+      # DOWNLOAD KEYS
       # ================================================
 
       - name: Download game files and keys
         env:
           GAME_URL: ${{ secrets.Game }}
           UPDATE_URL: ${{ secrets.Update }}
-          DLC_URL: ${{ secrets.DLC }}
-          KEYS_URL: ${{ secrets.Keys }}
+          DLC_URL: ${{ secrets.DLC_URL }}
+          KEYS_URL: ${{ secrets.Keys_URL }}
           CONTENT_SELECTION: ${{ inputs.content }}
         shell: bash
         run: |
@@ -233,7 +235,6 @@ jobs:
           download_file() {
             local url="$1"
             local output="$2"
-            local use_cache="${3:-true}"
             local filename
             local cached
             local temporary
@@ -247,7 +248,7 @@ jobs:
               exit 1
             fi
 
-            if [[ "$use_cache" == true && -s "$cached" ]]; then
+            if [[ -s "$cached" ]]; then
               echo "========================================"
               echo "CACHE HIT: $filename"
               echo "Reusing cached download."
@@ -285,95 +286,12 @@ jobs:
             ls -lh "$output"
             file "$output"
 
-            if [[ "$use_cache" == true ]]; then
-              cp "$output" "$cached"
-              echo "Saved $filename to download cache."
-            fi
+            cp "$output" "$cached"
+
+            echo "Saved $filename to download cache."
           }
 
-          download_gdrive_file() {
-            local raw_url="$1"
-            local output="$2"
-            local temporary="$output.part"
-            local cookie_jar="$WORK/gdrive_cookies.txt"
-
-            if [[ -z "${raw_url:-}" ]]; then
-              echo "::error::Google Drive URL is empty."
-              exit 1
-            fi
-
-            local file_id
-            file_id="$(python - "$raw_url" <<'PY'
-          import re
-          import sys
-          from urllib.parse import parse_qs, urlparse
-
-          url = sys.argv[1].strip()
-          patterns = [
-              r"/file/d/([a-zA-Z0-9_-]+)",
-              r"/d/([a-zA-Z0-9_-]+)",
-          ]
-          for pat in patterns:
-              m = re.search(pat, url)
-              if m:
-                  print(m.group(1))
-                  sys.exit(0)
-
-          qs = parse_qs(urlparse(url).query)
-          if "id" in qs and qs["id"]:
-              print(qs["id"][0])
-              sys.exit(0)
-
-          if re.fullmatch(r"[a-zA-Z0-9_-]{15,}", url):
-              print(url)
-              sys.exit(0)
-
-          sys.exit(1)
-          PY
-          )" || {
-              echo "::error::Could not extract a Google Drive file ID from the Keys secret."
-              exit 1
-            }
-
-            echo "========================================"
-            echo "Downloading encryption keys from Google Drive..."
-            echo "========================================"
-
-            local dl_url="https://drive.usercontent.google.com/download?id=${file_id}&export=download&confirm=t"
-
-            curl \
-              --fail \
-              --location \
-              --show-error \
-              --silent \
-              --retry 3 \
-              --retry-delay 5 \
-              --connect-timeout 30 \
-              --cookie-jar "$cookie_jar" \
-              --cookie "$cookie_jar" \
-              --output "$temporary" \
-              "$dl_url"
-
-            rm -f "$cookie_jar"
-
-            if [[ ! -s "$temporary" ]]; then
-              echo "::error::Downloaded keys file is empty."
-              exit 1
-            fi
-
-            if head -n 5 "$temporary" | grep -qiE '<!DOCTYPE html|<html'; then
-              echo "::error::Google Drive returned an HTML page instead of prod.keys. Make sure the file sharing is set to 'Anyone with the link'."
-              rm -f "$temporary"
-              exit 1
-            fi
-
-            mv "$temporary" "$output"
-            chmod 600 "$output"
-
-            echo "Keys download completed ($(stat -f%z "$output") bytes)."
-          }
-
-          download_file "$GAME_URL" "$WORK/game.download" true
+          download_file "$GAME_URL" "$WORK/game.download"
 
           case "${CONTENT_SELECTION:-}" in
             "Base game only")
@@ -400,34 +318,50 @@ jobs:
 
           if [[ "$INCLUDE_UPDATE" == true ]]; then
             if [[ -z "${UPDATE_URL:-}" ]]; then
-              echo "::error::Update was selected, but Update secret is not configured."
+              echo "::error::Update was selected, but the Update secret is not configured."
               exit 1
             fi
-            download_file "$UPDATE_URL" "$WORK/update.download" true
+            download_file "$UPDATE_URL" "$WORK/update.download"
           else
             echo "Update excluded by content selection; skipping."
           fi
 
           if [[ "$INCLUDE_DLC" == true ]]; then
             if [[ -z "${DLC_URL:-}" ]]; then
-              echo "::error::DLC was selected, but DLC secret is not configured."
+              echo "::error::DLC was selected, but DLC_URL is not configured."
               exit 1
             fi
-            download_file "$DLC_URL" "$WORK/dlc.download" true
+            download_file "$DLC_URL" "$WORK/dlc.download"
           else
             echo "DLC excluded by content selection; skipping."
           fi
 
           if [[ -z "${KEYS_URL:-}" ]]; then
-            echo "::error::Keys secret is empty."
+            echo "::error::Keys_URL secret is empty."
             exit 1
           fi
 
-          if [[ "$KEYS_URL" == *"drive.google.com"* || "$KEYS_URL" == *"drive.usercontent.google.com"* || "$KEYS_URL" != http* ]]; then
-            download_gdrive_file "$KEYS_URL" "$WORK/prod.keys"
-          else
-            download_file "$KEYS_URL" "$WORK/prod.keys" false
-            chmod 600 "$WORK/prod.keys"
+          echo "Downloading encryption keys..."
+
+          # Downloaded separately so the keys never enter the download cache.
+          (
+            umask 077
+            curl \
+              --fail \
+              --location \
+              --silent \
+              --show-error \
+              --retry 3 \
+              --retry-delay 5 \
+              --connect-timeout 30 \
+              --output "$WORK/prod.keys" \
+              "$KEYS_URL"
+          )
+
+          # Google Drive returns an HTML page (not the file) if sharing is wrong.
+          if ! grep -Eq '^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*[0-9A-Fa-f]+' "$WORK/prod.keys"; then
+            echo "::error::Keys_URL did not return a valid keys file. Check that it is a direct download link shared with 'Anyone with the link'."
+            exit 1
           fi
 
           test -s "$WORK/prod.keys"
@@ -903,7 +837,6 @@ jobs:
             fi
 
             echo ""
-
             echo "PREPARED PACKAGES"
             echo "-----------------"
 
@@ -920,7 +853,6 @@ jobs:
             fi
 
             echo ""
-
             echo "IPA OUTPUT"
             echo "----------"
 
@@ -932,13 +864,11 @@ jobs:
             fi
 
             echo ""
-
             echo "DISK SPACE"
             echo "----------"
             df -h "$RUNNER_TEMP" 2>&1 || true
 
             echo ""
-
             echo "DIAGNOSTICS COMPLETE"
             echo "=========================================="
 
@@ -987,4 +917,3 @@ jobs:
           rm -rf \
             "$RUNNER_TEMP/nxnative" \
             "$RUNNER_TEMP/GameFiles"
-```[span_0](start_span)[span_0](end_span)
