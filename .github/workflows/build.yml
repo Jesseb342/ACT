@@ -1,0 +1,330 @@
+name: NxNative - Generic IPA Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Choose the target device and texture support path"
+        required: true
+        type: choice
+        default: "iPhone 15 or older (BC fallback)"
+        options:
+          - "iPhone 15 or older (BC fallback)"
+          - "iPhone 15 Pro/Pro Max or newer (standard)"
+      content:
+        description: "Choose which game content to include"
+        required: true
+        type: choice
+        default: "Base game + update + DLC"
+        options:
+          - "Base game only"
+          - "Base game + update (no DLC)"
+          - "Base game + DLC (no update)"
+          - "Base game + update + DLC"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+
+      # ================================================
+      # SELECT AND VERIFY THE REQUIRED METALFX SDK
+      # ================================================
+
+      - name: Select and verify Xcode 27 MetalFX SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Installed Xcode applications:"
+          ls -d /Applications/Xcode*.app
+
+          sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+
+          xcodebuild -version
+
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+
+          echo "iOS SDK: $SDK_VERSION"
+          echo "SDK path: $SDK_PATH"
+
+          if [[ "$SDK_VERSION" != 27.* ]]; then
+            echo "::error::Expected iOS 27 SDK, found $SDK_VERSION."
+            exit 1
+          fi
+
+          METALFX_HEADERS="$SDK_PATH/System/Library/Frameworks/MetalFX.framework/Headers"
+
+          if [[ ! -d "$METALFX_HEADERS" ]]; then
+            echo "::error::MetalFX headers not found: $METALFX_HEADERS"
+            exit 1
+          fi
+
+          for symbol in reactiveMaskTextureUsage colorContentOffsetX; do
+            if ! grep -R -q "$symbol" "$METALFX_HEADERS"; then
+              echo "::error::Required MetalFX API '$symbol' is missing from the selected SDK."
+              exit 1
+            fi
+            echo "Verified MetalFX API: $symbol"
+          done
+
+      # ================================================
+      # CHECKOUT LATEST NXNATIVE SOURCES
+      # ================================================
+
+      - name: Checkout BC fallback version
+        if: inputs.device == 'iPhone 15 or older (BC fallback)'
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative
+          ref: no-bc
+          fetch-depth: 0
+
+      - name: Checkout latest standard NxNative
+        if: inputs.device == 'iPhone 15 Pro/Pro Max or newer (standard)'
+        uses: actions/checkout@v4
+        with:
+          repository: seedds/nxnative
+          ref: main
+          fetch-depth: 0
+
+      # ================================================
+      # UPDATE BC FALLBACK WITH LATEST UPSTREAM
+      # ================================================
+
+      - name: Update BC fallback with latest upstream NxNative
+        if: inputs.device == 'iPhone 15 or older (BC fallback)'
+        id: source-version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "BC fallback branch before upstream sync:"
+          git log -1 --format='%H %s'
+
+          git remote add upstream https://github.com/seedds/nxnative.git
+          git fetch --no-tags upstream main:refs/remotes/upstream/main
+
+          UPSTREAM_SHA="$(git rev-parse upstream/main)"
+          BC_SHA="$(git rev-parse HEAD)"
+
+          echo "Latest upstream NxNative: $UPSTREAM_SHA"
+          echo "BC fallback branch tip: $BC_SHA"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git merge --no-edit --no-ff "$UPSTREAM_SHA"; then
+            echo "::error::Could not merge latest upstream NxNative into the BC fallback branch. Resolve the conflict in the BC branch; the workflow will not discard either implementation."
+            exit 1
+          fi
+
+          MERGED_SHA="$(git rev-parse HEAD)"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "bc_branch_sha=$BC_SHA" >> "$GITHUB_OUTPUT"
+          echo "build_sha=$MERGED_SHA" >> "$GITHUB_OUTPUT"
+
+          echo "Merged build source:"
+          git log -1 --format='%H %s'
+          echo "Merge parents:"
+          git rev-list --parents -n 1 HEAD
+
+      # ================================================
+      # ENVIRONMENT
+      # ================================================
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          brew install xcodegen zstd spirv-cross unar glslang
+
+          command -v glslangValidator
+          glslangValidator --version
+
+          python -m pip install --upgrade pip
+
+          python -m pip install \
+            lz4 "capstone>=5,<6" fonttools zbic backports.zstd
+
+      # ================================================
+      # DOWNLOAD CACHE KEY
+      # ================================================
+
+      - name: Prepare download cache
+        id: cache-key
+        env:
+          GAME_URL: ${{ secrets.Game }}
+          UPDATE_URL: ${{ secrets.Update }}
+          DLC_URL: ${{ secrets.DLC }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import hashlib
+          import os
+
+          urls = [
+              os.environ.get("GAME_URL", "").strip(),
+              os.environ.get("UPDATE_URL", "").strip(),
+              os.environ.get("DLC_URL", "").strip(),
+          ]
+
+          if not urls[0]:
+              raise SystemExit("Game secret is empty.")
+
+          cache_key = hashlib.sha256(
+              "|".join(urls).encode()
+          ).hexdigest()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"key=nxnative-downloads-{cache_key}\n")
+
+          print("Download cache key prepared.")
+          PY
+
+          mkdir -p "$RUNNER_TEMP/nxnative/download-cache"
+
+      - name: Restore downloaded game files
+        id: download-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nxnative/download-cache
+          key: ${{ runner.os }}-${{ steps.cache-key.outputs.key }}
+
+      # ================================================
+      # DOWNLOAD GAME / UPDATE / DLC / KEYS
+      # ================================================
+
+      - name: Download game files and keys
+        env:
+          GAME_URL: ${{ secrets.Game }}
+          UPDATE_URL: ${{ secrets.Update }}
+          DLC_URL: ${{ secrets.DLC }}
+          KEYS_URL: ${{ secrets.Keys }}
+          CONTENT_SELECTION: ${{ inputs.content }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/nxnative"
+          CACHE="$WORK/download-cache"
+
+          mkdir -p "$WORK" "$CACHE"
+
+          download_file() {
+            local url="$1"
+            local output="$2"
+            local use_cache="${3:-true}"
+            local filename
+            local cached
+            local temporary
+
+            filename="$(basename "$output")"
+            cached="$CACHE/$filename"
+            temporary="$output.part"
+
+            if [[ -z "${url:-}" ]]; then
+              echo "::error::Download URL is empty."
+              exit 1
+            fi
+
+            if [[ "$use_cache" == true && -s "$cached" ]]; then
+              echo "========================================"
+              echo "CACHE HIT: $filename"
+              echo "Reusing cached download."
+              echo "========================================"
+
+              cp "$cached" "$output"
+              file "$output"
+              return
+            fi
+
+            echo "========================================"
+            echo "CACHE MISS: $filename"
+            echo "Starting direct download..."
+            echo "========================================"
+
+            curl \
+              --fail \
+              --location \
+              --show-error \
+              --progress-bar \
+              --retry 3 \
+              --retry-delay 5 \
+              --connect-timeout 30 \
+              --output "$temporary" \
+              "$url"
+
+            if [[ ! -s "$temporary" ]]; then
+              echo "::error::Downloaded file is empty."
+              exit 1
+            fi
+
+            mv "$temporary" "$output"
+
+            echo "Download completed:"
+            ls -lh "$output"
+            file "$output"
+
+            if [[ "$use_cache" == true ]]; then
+              cp "$output" "$cached"
+              echo "Saved $filename to download cache."
+            fi
+          }
+
+          download_gdrive_file() {
+            local raw# This is a basic workflow to help you get started with Actions
+
+name: CI
+
+# Controls when the workflow will run
+on:
+  # Triggers the workflow on push or pull request events but only for the "main" branch
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+
+# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+jobs:
+  # This workflow contains a single job called "build"
+  build:
+    # The type of runner that the job will run on
+    runs-on: ubuntu-latest
+
+    # Steps represent a sequence of tasks that will be executed as part of the job
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
+      - uses: actions/checkout@v4
+
+      # Runs a single command using the runners shell
+      - name: Run a one-line script
+        run: echo Hello, world!
+
+      # Runs a set of commands using the runners shell
+      - name: Run a multi-line script
+        run: |
+          echo Add other actions to build,
+          echo test, and deploy your project.
