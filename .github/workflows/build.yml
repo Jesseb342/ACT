@@ -1,5 +1,5 @@
 
-name: Auto Clicker - iOS Test Build
+name: Auto Clicker - Diagnostic Build
 
 on:
   workflow_dispatch:
@@ -9,19 +9,20 @@ permissions:
 
 jobs:
   build:
-    name: Build Auto Clicker IPA
+    name: Build and Diagnose Auto Clicker
     runs-on: macos-15
     timeout-minutes: 30
 
     steps:
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
       - name: Create project
         run: |
-          mkdir -p AutoClicker/AutoClicker.xcodeproj
-          mkdir -p AutoClicker/Payload
+          mkdir -p AutoClicker
+          cd AutoClicker
 
-      - name: Create SwiftUI application
-        run: |
-          cat > AutoClicker/ContentView.swift <<'EOF'
+          cat > ContentView.swift <<'EOF'
           import SwiftUI
 
           struct ContentView: View {
@@ -39,15 +40,14 @@ jobs:
 
                       Text("\(Int(cps))")
                           .font(.system(size: 72, weight: .light, design: .rounded))
-                          .contentTransition(.numericText())
 
                       Text("CLICKS PER SECOND")
                           .font(.system(size: 12))
                           .foregroundStyle(.secondary)
 
                       Slider(value: $cps, in: 1...1000, step: 1)
-                          .onChange(of: cps) {
-                              cpsText = "\(Int(cps))"
+                          .onChange(of: cps) { value in
+                              cpsText = "\(Int(value))"
                           }
 
                       HStack {
@@ -62,9 +62,9 @@ jobs:
                           .keyboardType(.numberPad)
                           .textFieldStyle(.roundedBorder)
                           .multilineTextAlignment(.center)
-                          .onChange(of: cpsText) {
-                              if let value = Double(cpsText) {
-                                  cps = min(1000, max(1, value))
+                          .onChange(of: cpsText) { value in
+                              if let number = Double(value) {
+                                  cps = min(1000, max(1, number))
                               }
                           }
 
@@ -86,7 +86,7 @@ jobs:
 
                       Spacer()
 
-                      Text("Version 1.0 - Test Build")
+                      Text("Version 1.0 - Diagnostic Build")
                           .font(.caption2)
                           .foregroundStyle(.secondary)
                   }
@@ -105,153 +105,40 @@ jobs:
           }
           EOF
 
-      - name: Create Xcode project
-        run: |
-          cat > AutoClicker/AutoClicker.xcodeproj/project.pbxproj <<'EOF'
-          // !$*UTF8*$!
-          {
-            archiveVersion = 1;
-            classes = {};
-            objectVersion = 56;
-            objects = {
-              A10000000000000000000001 = {
-                isa = PBXProject;
-                attributes = { LastUpgradeCheck = 1600; };
-                buildConfigurationList = A10000000000000000000010;
-                compatibilityVersion = "Xcode 14.0";
-                developmentRegion = en;
-                hasScannedForEncodings = 0;
-                knownRegions = (en, Base);
-                mainGroup = A10000000000000000000002;
-                productRefGroup = A10000000000000000000004;
-                projectDirPath = "";
-                projectRoot = "";
-                targets = (A10000000000000000000003);
-              };
-              A10000000000000000000002 = {
-                isa = PBXGroup;
-                children = (A10000000000000000000005, A10000000000000000000004);
-                sourceTree = "<group>";
-              };
-              A10000000000000000000004 = {
-                isa = PBXGroup;
-                children = (A10000000000000000000006);
-                name = Products;
-                sourceTree = "<group>";
-              };
-              A10000000000000000000005 = {
-                isa = PBXGroup;
-                children = (A10000000000000000000007);
-                path = .;
-                sourceTree = "<group>";
-              };
-              A10000000000000000000006 = {
-                isa = PBXFileReference;
-                explicitFileType = wrapper.application;
-                includeInIndex = 0;
-                path = AutoClicker.app;
-                sourceTree = BUILT_PRODUCTS_DIR;
-              };
-              A10000000000000000000007 = {
-                isa = PBXFileReference;
-                lastKnownFileType = sourcecode.swift;
-                path = ContentView.swift;
-                sourceTree = "<group>";
-              };
-              A10000000000000000000003 = {
-                isa = PBXNativeTarget;
-                buildConfigurationList = A10000000000000000000011;
-                buildPhases = (
-                  A10000000000000000000008,
-                  A10000000000000000000009,
-                  A1000000000000000000000A
-                );
-                buildRules = ();
-                dependencies = ();
-                name = AutoClicker;
-                productName = AutoClicker;
-                productReference = A10000000000000000000006;
-                productType = "com.apple.product-type.application";
-              };
-              A10000000000000000000008 = {
-                isa = PBXSourcesBuildPhase;
-                buildActionMask = 2147483647;
-                files = ();
-                runOnlyForDeploymentPostprocessing = 0;
-              };
-              A10000000000000000000009 = {
-                isa = PBXFrameworksBuildPhase;
-                buildActionMask = 2147483647;
-                files = ();
-                runOnlyForDeploymentPostprocessing = 0;
-              };
-              A1000000000000000000000A = {
-                isa = PBXResourcesBuildPhase;
-                buildActionMask = 2147483647;
-                files = ();
-                runOnlyForDeploymentPostprocessing = 0;
-              };
-              A10000000000000000000010 = {
-                isa = XCConfigurationList;
-                buildConfigurations = (A10000000000000000000012, A10000000000000000000013);
-                defaultConfigurationIsVisible = 0;
-                defaultConfigurationName = Release;
-              };
-              A10000000000000000000011 = {
-                isa = XCConfigurationList;
-                buildConfigurations = (A10000000000000000000014, A10000000000000000000015);
-                defaultConfigurationIsVisible = 0;
-                defaultConfigurationName = Release;
-              };
-              A10000000000000000000012 = {
-                isa = XCBuildConfiguration;
-                buildSettings = { };
-                name = Debug;
-              };
-              A10000000000000000000013 = {
-                isa = XCBuildConfiguration;
-                buildSettings = { };
-                name = Release;
-              };
-              A10000000000000000000014 = {
-                isa = XCBuildConfiguration;
-                buildSettings = {
-                  PRODUCT_BUNDLE_IDENTIFIER = com.jesseb342.autoclicker;
-                  PRODUCT_NAME = AutoClicker;
-                  SWIFT_VERSION = 5.0;
-                  TARGETED_DEVICE_FAMILY = "1,2";
-                  IPHONEOS_DEPLOYMENT_TARGET = 16.0;
-                  SDKROOT = iphoneos;
-                  GENERATE_INFOPLIST_FILE = YES;
-                  INFOPLIST_KEY_CFBundleDisplayName = "Auto Clicker";
-                  INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-                  CODE_SIGNING_ALLOWED = NO;
-                };
-                name = Debug;
-              };
-              A10000000000000000000015 = {
-                isa = XCBuildConfiguration;
-                buildSettings = {
-                  PRODUCT_BUNDLE_IDENTIFIER = com.jesseb342.autoclicker;
-                  PRODUCT_NAME = AutoClicker;
-                  SWIFT_VERSION = 5.0;
-                  TARGETED_DEVICE_FAMILY = "1,2";
-                  IPHONEOS_DEPLOYMENT_TARGET = 16.0;
-                  SDKROOT = iphoneos;
-                  GENERATE_INFOPLIST_FILE = YES;
-                  INFOPLIST_KEY_CFBundleDisplayName = "Auto Clicker";
-                  INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-                  CODE_SIGNING_ALLOWED = NO;
-                };
-                name = Release;
-              };
-            };
-            rootObject = A10000000000000000000001;
-          }
+          cat > project.yml <<'EOF'
+          name: AutoClicker
+
+          options:
+            bundleIdPrefix: com.jesseb342
+            deploymentTarget:
+              iOS: "16.0"
+
+          targets:
+            AutoClicker:
+              type: application
+              platform: iOS
+              sources:
+                - path: ContentView.swift
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.jesseb342.autoclicker
+                  PRODUCT_NAME: AutoClicker
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_CFBundleDisplayName: "Auto Clicker"
+                  CODE_SIGNING_ALLOWED: NO
           EOF
 
-      - name: Build unsigned app
+      - name: Generate Xcode project
         run: |
+          cd AutoClicker
+          xcodegen generate
+
+      - name: Build application
+        run: |
+          set -o pipefail
+
           xcodebuild \
             -project AutoClicker/AutoClicker.xcodeproj \
             -scheme AutoClicker \
@@ -259,21 +146,156 @@ jobs:
             -sdk iphoneos \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
-            build
+            build 2>&1 | tee build.log
+
+      - name: Diagnose executable
+        if: always()
+        run: |
+          REPORT="$GITHUB_WORKSPACE/diagnostic-report.txt"
+          APP="$GITHUB_WORKSPACE/build/Build/Products/Release-iphoneos/AutoClicker.app"
+          BIN="$APP/AutoClicker"
+
+          {
+            echo "AUTO CLICKER DIAGNOSTIC REPORT"
+            echo "=============================="
+            echo ""
+            echo "DATE:"
+            date
+            echo ""
+
+            echo "XCODE VERSION:"
+            xcodebuild -version
+            echo ""
+
+            echo "BUILD RESULT:"
+            if [ -d "$APP" ]; then
+              echo "APP DIRECTORY EXISTS"
+            else
+              echo "APP DIRECTORY MISSING"
+            fi
+            echo ""
+
+            echo "EXECUTABLE:"
+            if [ -f "$BIN" ]; then
+              echo "EXECUTABLE EXISTS"
+              echo "FILE SIZE:"
+              stat -f "%z bytes" "$BIN"
+              echo ""
+              echo "FILE TYPE:"
+              file "$BIN"
+              echo ""
+              echo "ARCHITECTURE:"
+              lipo -info "$BIN" 2>&1 || true
+              echo ""
+              echo "MACH-O HEADER:"
+              otool -hv "$BIN" 2>&1 || true
+              echo ""
+              echo "SHA256:"
+              shasum -a 256 "$BIN"
+            else
+              echo "EXECUTABLE MISSING"
+            fi
+
+            echo ""
+            echo "INFO.PLIST:"
+            if [ -f "$APP/Info.plist" ]; then
+              plutil -p "$APP/Info.plist"
+            else
+              echo "MISSING"
+            fi
+
+            echo ""
+            echo "CODE SIGNATURE:"
+            if [ -f "$BIN" ]; then
+              codesign -dv --verbose=4 "$APP" 2>&1 || true
+              echo ""
+              codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 || true
+            fi
+
+            echo ""
+            echo "BUILD LOG ERRORS:"
+            grep -iE "error:|warning:" "$GITHUB_WORKSPACE/build.log" | tail -80 || true
+
+          } > "$REPORT" 2>&1
+
+          cat "$REPORT"
 
       - name: Package IPA
+        if: success()
         run: |
           APP="build/Build/Products/Release-iphoneos/AutoClicker.app"
 
-          test -d "$APP"
+          test -f "$APP/AutoClicker"
+          test -f "$APP/Info.plist"
+
           mkdir -p Payload
           cp -R "$APP" Payload/
-          zip -qr AutoClicker.ipa Payload
 
-      - name: Upload IPA
+          zip -qry AutoClicker.ipa Payload
+
+          test -s AutoClicker.ipa
+
+      - name: Verify IPA contents
+        if: success()
+        run: |
+          mkdir -p ipa-check
+
+          unzip -q AutoClicker.ipa -d ipa-check
+
+          ORIGINAL="build/Build/Products/Release-iphoneos/AutoClicker.app/AutoClicker"
+          PACKAGED="ipa-check/Payload/AutoClicker.app/AutoClicker"
+
+          echo "ORIGINAL EXECUTABLE:"
+          shasum -a 256 "$ORIGINAL"
+
+          echo "PACKAGED EXECUTABLE:"
+          shasum -a 256 "$PACKAGED"
+
+          if cmp -s "$ORIGINAL" "$PACKAGED"; then
+            echo "PASS: Executables are identical."
+          else
+            echo "FAIL: Executables differ."
+            exit 1
+          fi
+
+          echo ""
+          echo "IPA CONTENTS:"
+          unzip -l AutoClicker.ipa
+
+          echo ""
+          echo "PACKAGED ARCHITECTURE:"
+          file "$PACKAGED"
+          lipo -info "$PACKAGED"
+
+          echo ""
+          echo "PACKAGED SIGNATURE:"
+          codesign -dv --verbose=4 ipa-check/Payload/AutoClicker.app 2>&1 || true
+
+          {
+            echo ""
+            echo "IPA VERIFICATION"
+            echo "================"
+            echo "Original and packaged executable comparison: PASS"
+            echo "IPA archive listing:"
+            unzip -l AutoClicker.ipa
+          } >> diagnostic-report.txt
+
+      - name: Upload diagnostic report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AutoClicker-Unsigned-IPA
+          name: AutoClicker-Diagnostic-Report
+          path: |
+            diagnostic-report.txt
+            build.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoClicker-Diagnostic-IPA
           path: AutoClicker.ipa
           if-no-files-found: error
           retention-days: 7
