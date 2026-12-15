@@ -76,14 +76,14 @@ jobs:
           done
 
       # ================================================
-      # CHECKOUT LATEST NXNATIVE SOURCES
+      # CHECKOUT NXNATIVE SOURCES
       # ================================================
 
       - name: Checkout BC fallback version
         if: inputs.device == 'iPhone 15 or older (BC fallback)'
         uses: actions/checkout@v4
         with:
-          repository: mianmuhammadse/nxnative
+          repository: mianmuhammadse/nxnative-nobc
           ref: no-bc
           fetch-depth: 0
 
@@ -96,45 +96,41 @@ jobs:
           fetch-depth: 0
 
       # ================================================
-      # UPDATE BC FALLBACK WITH LATEST UPSTREAM
+      # VERIFY BC FALLBACK SOURCE AND TRACK UPSTREAM
       # ================================================
 
-      - name: Update BC fallback with latest upstream NxNative
+      - name: Verify BC fallback source version
         if: inputs.device == 'iPhone 15 or older (BC fallback)'
         id: source-version
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "BC fallback branch before upstream sync:"
+          echo "BC fallback source:"
           git log -1 --format='%H %s'
+
+          BC_SHA="$(git rev-parse HEAD)"
 
           git remote add upstream https://github.com/seedds/nxnative.git
           git fetch --no-tags upstream main:refs/remotes/upstream/main
 
           UPSTREAM_SHA="$(git rev-parse upstream/main)"
-          BC_SHA="$(git rev-parse HEAD)"
 
-          echo "Latest upstream NxNative: $UPSTREAM_SHA"
-          echo "BC fallback branch tip: $BC_SHA"
+          echo "BC fallback commit: $BC_SHA"
+          echo "Latest upstream commit: $UPSTREAM_SHA"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "bc_branch_sha=$BC_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "build_sha=$BC_SHA" >> "$GITHUB_OUTPUT"
 
-          if ! git merge --no-edit --no-ff "$UPSTREAM_SHA"; then
-            echo "::error::Could not merge latest upstream NxNative into the BC fallback branch. Resolve the conflict in the BC branch; the workflow will not discard either implementation."
-            exit 1
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "BC branch includes the latest upstream commit."
+          else
+            echo "::warning::BC fallback branch does not yet include the latest upstream commit. Building from the existing BC branch without merging."
           fi
 
-          MERGED_SHA="$(git rev-parse HEAD)"
-          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
-          echo "bc_branch_sha=$BC_SHA" >> "$GITHUB_OUTPUT"
-          echo "build_sha=$MERGED_SHA" >> "$GITHUB_OUTPUT"
-
-          echo "Merged build source:"
+          echo "Verified BC fallback build source:"
           git log -1 --format='%H %s'
-          echo "Merge parents:"
-          git rev-list --parents -n 1 HEAD
 
       # ================================================
       # ENVIRONMENT
