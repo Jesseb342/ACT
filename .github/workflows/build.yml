@@ -505,6 +505,7 @@ jobs:
           mkdir -p "$GAME_DIR"
 
           python - "$WORK" "$GAME_DIR" <<'PY'
+          import os
           import shutil
           import subprocess
           import sys
@@ -590,20 +591,34 @@ jobs:
 
                   if not extracted_ok and label == "game":
                       parts_dir = work / "parts"
-                      vol_candidates = sorted(
-                          p for p in parts_dir.glob("game1_*")
-                          if p.is_file()
+                      ordered_parts = (
+                          sorted(p for p in parts_dir.glob("game1_*") if p.is_file())
+                          + sorted(p for p in parts_dir.glob("game2_*") if p.is_file())
                       )
-                      for vol in vol_candidates[:1]:
-                          print(f"Trying multi-volume RAR extraction from: {vol.name}")
+                      if len(ordered_parts) >= 2:
+                          vol_dir = work / "volumes-game"
+                          shutil.rmtree(vol_dir, ignore_errors=True)
+                          vol_dir.mkdir(parents=True, exist_ok=True)
+
+                          staged_vols = []
+                          for idx, part in enumerate(ordered_parts, start=1):
+                              vol_name = vol_dir / f"game.part{idx}.rar"
+                              os.symlink(part, vol_name)
+                              staged_vols.append(vol_name)
+
+                          print(
+                              "Trying staged RAR5 volumes: "
+                              + ", ".join(p.name for p in staged_vols)
+                          )
+                          shutil.rmtree(extract_dir, ignore_errors=True)
+                          extract_dir.mkdir(parents=True, exist_ok=True)
                           res = subprocess.run(
-                              ["7zz", "x", "-y", f"-o{extract_dir}", str(vol)],
+                              ["7zz", "x", "-y", f"-o{extract_dir}", str(staged_vols[0])],
                               check=False,
                           )
                           all_files = [p for p in extract_dir.rglob("*") if p.is_file()]
                           if res.returncode == 0 and all_files:
                               extracted_ok = True
-                              break
 
                   all_files = sorted(p for p in extract_dir.rglob("*") if p.is_file())
                   print(f"Extracted {len(all_files)} file(s) for {label}:")
@@ -704,6 +719,7 @@ jobs:
           WORK="$RUNNER_TEMP/nxnative"
           rm -rf \
             "$WORK/parts" \
+            "$WORK/volumes-game" \
             "$WORK/extracted-game" \
             "$WORK/extracted-update" \
             "$WORK/extracted-dlc" \
