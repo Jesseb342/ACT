@@ -217,56 +217,37 @@ jobs:
             lz4 "capstone>=5,<6" fonttools zbic backports.zstd
 
       # ================================================
-      # DOWNLOAD CACHE KEY
+      # FIX 1: RECLAIM DISK SPACE BEFORE DOWNLOADS
       # ================================================
 
-      - name: Prepare download cache
-        id: cache-key
-        env:
-          GAME_1: ${{ secrets.Game_1 }}
-          GAME_2: ${{ secrets.Game_2 }}
-          UPDATE_SRC: ${{ secrets.Update }}
-          DLC_SRC: ${{ secrets.DLC }}
+      - name: Reclaim disk space before downloads
         shell: bash
         run: |
           set -euo pipefail
 
-          python - <<'PY'
-          import hashlib
-          import os
+          echo "Disk space before pre-download cleanup:"
+          df -h / "$RUNNER_TEMP"
 
-          sources = [
-              os.environ.get("GAME_1", "").strip(),
-              os.environ.get("GAME_2", "").strip(),
-              os.environ.get("UPDATE_SRC", "").strip(),
-              os.environ.get("DLC_SRC", "").strip(),
-          ]
+          echo "Removing simulator devices and runtimes (not the iOS SDK)..."
+          xcrun simctl shutdown all || true
+          xcrun simctl delete all || true
+          xcrun simctl runtime delete all || true
 
-          if not sources[0] and not sources[1]:
-              raise SystemExit("Both Game_1 and Game_2 secrets are empty.")
+          echo "Removing Xcode build and simulator caches..."
+          rm -rf \
+            "$HOME/Library/Developer/Xcode/DerivedData" \
+            "$HOME/Library/Developer/CoreSimulator/Caches" \
+            "$HOME/Library/Caches/org.swift.swiftpm" \
+            "$HOME/Library/Caches/Homebrew"
+          brew cleanup -s || true
 
-          cache_key = hashlib.sha256(
-              "|".join(sources).encode()
-          ).hexdigest()
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"key=nxnative-downloads-{cache_key}\n")
-
-          print("Download cache key prepared.")
-          PY
-
-          mkdir -p "$RUNNER_TEMP/nxnative/download-cache"
-
-      - name: Restore downloaded game files
-        id: download-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/nxnative/download-cache
-          key: ${{ runner.os }}-${{ steps.cache-key.outputs.key }}
+          echo "Disk space after pre-download cleanup:"
+          df -h / "$RUNNER_TEMP"
 
       # ================================================
       # DOWNLOAD GAME / UPDATE / DLC
       # DECODE BASE64 KEYS
+      # (FIX 2: NO DUPLICATE PART-LEVEL CACHE COPIES)
       # ================================================
 
       - name: Download game files and decode keys
@@ -282,10 +263,9 @@ jobs:
           set -euo pipefail
 
           WORK="$RUNNER_TEMP/nxnative"
-          CACHE="$WORK/download-cache"
           PARTS_DIR="$WORK/parts"
 
-          mkdir -p "$WORK" "$CACHE" "$PARTS_DIR"
+          mkdir -p "$WORK" "$PARTS_DIR"
 
           parse_urls() {
             local raw="${1:-}"
@@ -296,11 +276,10 @@ jobs:
             local url="$1"
             local output="$2"
             local filename
-            local cached
             local temporary
+            local rc
 
             filename="$(basename "$output")"
-            cached="$CACHE/$filename"
             temporary="$output.part"
 
             if [[ -z "${url:-}" ]]; then
@@ -308,22 +287,12 @@ jobs:
               exit 1
             fi
 
-            if [[ -s "$cached" ]]; then
-              echo "========================================"
-              echo "CACHE HIT: $filename"
-              echo "Reusing cached download."
-              echo "========================================"
-
-              cp "$cached" "$output"
-              file "$output" || true
-              return
-            fi
-
             echo "========================================"
-            echo "CACHE MISS: $filename"
-            echo "Starting direct download..."
+            echo "Downloading: $filename"
+            df -h "$(dirname "$temporary")" || true
             echo "========================================"
 
+            set +e
             curl \
               --fail \
               --location \
@@ -334,9 +303,19 @@ jobs:
               --connect-timeout 30 \
               --output "$temporary" \
               "$url"
+            rc=$?
+            set -e
+
+            if [[ "$rc" -ne 0 ]]; then
+              echo "::error::curl failed (rc=$rc) writing $temporary"
+              df -h / "$RUNNER_TEMP" || true
+              rm -f "$temporary"
+              exit "$rc"
+            fi
 
             if [[ ! -s "$temporary" ]]; then
               echo "::error::Downloaded file is empty: $filename"
+              rm -f "$temporary"
               exit 1
             fi
 
@@ -345,9 +324,6 @@ jobs:
             echo "Download completed:"
             ls -lh "$output"
             file "$output" || true
-
-            cp "$output" "$cached"
-            echo "Saved $filename to download cache."
           }
 
           download_secret_parts() {
@@ -377,6 +353,23 @@ jobs:
             fi
           }
 
+          assemble_parts() {
+            local manifest="$1"
+            local output="$2"
+            local part_file
+
+            rm -f "$output"
+            while IFS= read -r part_file; do
+              cat "$part_file" >> "$output"
+              rm -f "$part_file"
+            done < "$manifest"
+
+            if [[ ! -s "$output" ]]; then
+              echo "::error::Assembled output is empty: $output"
+              exit 1
+            fi
+          }
+
           GAME_MANIFEST="$PARTS_DIR/game.manifest"
           : > "$GAME_MANIFEST"
 
@@ -400,16 +393,7 @@ jobs:
             exit 1
           fi
 
-          rm -f "$WORK/game.download"
-          while IFS= read -r part_file; do
-            cat "$part_file" >> "$WORK/game.download"
-          done < "$GAME_MANIFEST"
-
-          if [[ ! -s "$WORK/game.download" ]]; then
-            echo "::error::Combined game download is empty."
-            exit 1
-          fi
-
+          assemble_parts "$GAME_MANIFEST" "$WORK/game.download"
           echo "Combined base game size: $(stat -f%z "$WORK/game.download") bytes"
           file "$WORK/game.download" || true
 
@@ -442,11 +426,7 @@ jobs:
               exit 1
             fi
             download_secret_parts "Update" "$UPDATE_SRC" "update" "$PARTS_DIR/update.manifest"
-            rm -f "$WORK/update.download"
-            while IFS= read -r part_file; do
-              cat "$part_file" >> "$WORK/update.download"
-            done < "$PARTS_DIR/update.manifest"
-            test -s "$WORK/update.download"
+            assemble_parts "$PARTS_DIR/update.manifest" "$WORK/update.download"
           else
             echo "Update excluded by content selection; skipping."
           fi
@@ -457,11 +437,7 @@ jobs:
               exit 1
             fi
             download_secret_parts "DLC" "$DLC_SRC" "dlc" "$PARTS_DIR/dlc.manifest"
-            rm -f "$WORK/dlc.download"
-            while IFS= read -r part_file; do
-              cat "$part_file" >> "$WORK/dlc.download"
-            done < "$PARTS_DIR/dlc.manifest"
-            test -s "$WORK/dlc.download"
+            assemble_parts "$PARTS_DIR/dlc.manifest" "$WORK/dlc.download"
           else
             echo "DLC excluded by content selection; skipping."
           fi
@@ -509,17 +485,6 @@ jobs:
           test -s "$WORK/prod.keys"
 
           echo "All downloads and key preparation completed."
-
-      # ================================================
-      # SAVE DOWNLOAD CACHE
-      # ================================================
-
-      - name: Save downloaded game files
-        if: success() && steps.download-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/nxnative/download-cache
-          key: ${{ runner.os }}-${{ steps.cache-key.outputs.key }}
 
       # ================================================
       # EXTRACT RAR / VALIDATE PACKAGES
@@ -707,10 +672,9 @@ jobs:
           rm -rf "$HOME/Library/Caches/Homebrew"
           brew cleanup -s || true
 
-          echo "Removing duplicate source downloads and download cache..."
+          echo "Removing duplicate source downloads..."
           WORK="$RUNNER_TEMP/nxnative"
           rm -rf \
-            "$WORK/download-cache" \
             "$WORK/parts" \
             "$WORK/extracted-game" \
             "$WORK/extracted-update" \
@@ -958,12 +922,6 @@ jobs:
 
             echo ""
 
-            echo "CACHE INFORMATION"
-            echo "-----------------"
-            echo "Cache key: ${{ steps.cache-key.outputs.key }}"
-            echo "Cache hit: ${{ steps.download-cache.outputs.cache-hit }}"
-            echo ""
-
             echo "DOWNLOADED FILES (REMOVED AFTER EXTRACTION)"
             echo "-----------------------------------------"
 
@@ -1017,7 +975,7 @@ jobs:
             echo ""
             echo "DISK SPACE"
             echo "----------"
-            df -h "$RUNNER_TEMP" 2>&1 || true
+            df -h / "$RUNNER_TEMP" 2>&1 || true
 
             echo ""
             echo "DIAGNOSTICS COMPLETE"
