@@ -21,6 +21,15 @@ on:
           - "Base game + update (no DLC)"
           - "Base game + DLC (no update)"
           - "Base game + update + DLC"
+      bc_sync_mode:
+        description: "How to sync upstream/main into no-bc when conflicts occur"
+        required: true
+        type: choice
+        default: "auto-fallback"
+        options:
+          - "auto-fallback"
+          - "strict"
+          - "skip-merge"
 
 permissions:
   contents: read
@@ -99,8 +108,10 @@ jobs:
       # ================================================
 
       - name: Update BC fallback with latest upstream NxNative
-        if: inputs.device == 'iPhone 15 or older (BC fallback)'
+        if: inputs.device == 'iPhone 15 or older (BC fallback)' && inputs.bc_sync_mode != 'skip-merge'
         id: source-version
+        env:
+          BC_SYNC_MODE: ${{ inputs.bc_sync_mode }}
         shell: bash
         run: |
           set -euo pipefail
@@ -120,15 +131,56 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if ! git merge --no-edit --no-ff "$UPSTREAM_SHA"; then
-            echo "::error::Could not merge latest upstream NxNative into the BC fallback branch. Resolve the conflict in the BC branch; the workflow will not discard either implementation."
-            exit 1
+          set +e
+          git merge --no-commit --no-ff "$UPSTREAM_SHA"
+          MERGE_RC=$?
+          set -e
+
+          FALLBACK_FILES=""
+
+          if [ "$MERGE_RC" -ne 0 ]; then
+            if [ "$BC_SYNC_MODE" = "strict" ]; then
+              echo "::error::Could not merge latest upstream NxNative into the BC fallback branch."
+              exit 1
+            fi
+
+            CONFLICTS="$(git diff --name-only --diff-filter=U)"
+            echo "::warning::Merge conflicts detected; applying auto-fallback policy."
+            echo "Conflicting files:"
+            echo "$CONFLICTS"
+
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              case "$path" in
+                README.md|docs/*|*/README.md|docs/env_switches.tsv|docs/settings.md)
+                  echo "  [theirs -> upstream] $path"
+                  git checkout --theirs -- "$path"
+                  git add -- "$path"
+                  ;;
+                *)
+                  echo "  [ours -> no-bc fallback] $path"
+                  git checkout --ours -- "$path"
+                  git add -- "$path"
+                  FALLBACK_FILES="${FALLBACK_FILES}${path}"$'\n'
+                  ;;
+              esac
+            done <<< "$CONFLICTS"
+
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "::error::Unresolved conflicts remain after auto-fallback."
+              exit 1
+            fi
           fi
+
+          git commit --no-edit -m "merge: upstream/main ($UPSTREAM_SHA) into no-bc ($BC_SYNC_MODE)"
 
           MERGED_SHA="$(git rev-parse HEAD)"
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
           echo "bc_branch_sha=$BC_SHA" >> "$GITHUB_OUTPUT"
           echo "build_sha=$MERGED_SHA" >> "$GITHUB_OUTPUT"
+          echo "BC_MERGE_FALLBACK_FILES<<EOF" >> "$GITHUB_ENV"
+          printf '%s' "$FALLBACK_FILES" >> "$GITHUB_ENV"
+          echo "EOF" >> "$GITHUB_ENV"
 
           echo "Merged build source:"
           git log -1 --format='%H %s'
@@ -851,6 +903,7 @@ jobs:
         env:
           DEVICE: ${{ inputs.device }}
           CONTENT_SELECTION: ${{ inputs.content }}
+          BC_SYNC_MODE: ${{ inputs.bc_sync_mode }}
           BUILD_STATUS: ${{ job.status }}
         shell: bash
         run: |
@@ -871,6 +924,7 @@ jobs:
             echo "Status: $BUILD_STATUS"
             echo "Device: $DEVICE"
             echo "Content selection: $CONTENT_SELECTION"
+            echo "BC sync mode: $BC_SYNC_MODE"
             echo "Profile selection: Automatic (nxnative profile lookup / survey fallback)"
             echo "Detected title ID: ${DETECTED_TITLE_ID:-Not detected}"
             echo "Runner OS: $RUNNER_OS"
@@ -885,6 +939,12 @@ jobs:
             echo "Branch: $(git branch --show-current 2>/dev/null || echo unknown)"
             echo "NxNative upstream main: $(git rev-parse upstream/main 2>/dev/null || git rev-parse HEAD 2>/dev/null || echo unknown)"
             echo "BC fallback branch tip: $(git rev-parse refs/remotes/origin/no-bc 2>/dev/null || echo not-applicable)"
+            echo "BC merge fallback files (--ours):"
+            if [[ -n "${BC_MERGE_FALLBACK_FILES:-}" ]]; then
+              printf '%s\n' "$BC_MERGE_FALLBACK_FILES"
+            else
+              echo "None"
+            fi
             echo ""
 
             echo "TOOL VERSIONS"
