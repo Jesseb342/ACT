@@ -334,13 +334,19 @@ jobs:
             local url
             local part_path
             local part_hash
+            local ext_from_url
 
             : > "$out_manifest"
 
             while IFS= read -r url; do
               idx=$((idx + 1))
               part_hash="$(printf '%s' "$url" | shasum -a 256 | awk '{print $1}' | cut -c1-12)"
-              part_path="$PARTS_DIR/${prefix}_$(printf '%03d' "$idx")_${part_hash}.bin"
+              ext_from_url="$(printf '%s' "$url" | sed -E 's/[?#].*$//' | grep -oE '\.(rar|r[0-9]{2}|part[0-9]+\.rar|[0-9]{3}|zip|7z|nsp|xci|nsz|xcz)$' | tail -n1 || true)"
+              if [[ -n "$ext_from_url" ]]; then
+                part_path="$PARTS_DIR/${prefix}_$(printf '%03d' "$idx")_${part_hash}${ext_from_url}"
+              else
+                part_path="$PARTS_DIR/${prefix}_$(printf '%03d' "$idx")_${part_hash}.bin"
+              fi
               echo "[$secret_name] Part $idx -> $(basename "$part_path")"
               download_single "$url" "$part_path"
               printf '%s\n' "$part_path" >> "$out_manifest"
@@ -360,7 +366,6 @@ jobs:
             rm -f "$output"
             while IFS= read -r part_file; do
               cat "$part_file" >> "$output"
-              rm -f "$part_file"
             done < "$manifest"
 
             if [[ ! -s "$output" ]]; then
@@ -574,7 +579,6 @@ jobs:
                   for cmd in (
                       ["unar", "-o", str(extract_dir), str(source)],
                       ["7zz", "x", "-y", f"-o{extract_dir}", str(source)],
-                      ["unrar", "x", "-o+", str(source), str(extract_dir)],
                   ):
                       if shutil.which(cmd[0]) is None:
                           continue
@@ -583,6 +587,23 @@ jobs:
                       if res.returncode == 0 and all_files:
                           extracted_ok = True
                           break
+
+                  if not extracted_ok and label == "game":
+                      parts_dir = work / "parts"
+                      vol_candidates = sorted(
+                          p for p in parts_dir.glob("game1_*")
+                          if p.is_file()
+                      )
+                      for vol in vol_candidates[:1]:
+                          print(f"Trying multi-volume RAR extraction from: {vol.name}")
+                          res = subprocess.run(
+                              ["7zz", "x", "-y", f"-o{extract_dir}", str(vol)],
+                              check=False,
+                          )
+                          all_files = [p for p in extract_dir.rglob("*") if p.is_file()]
+                          if res.returncode == 0 and all_files:
+                              extracted_ok = True
+                              break
 
                   all_files = sorted(p for p in extract_dir.rglob("*") if p.is_file())
                   print(f"Extracted {len(all_files)} file(s) for {label}:")
