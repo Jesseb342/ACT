@@ -1,0 +1,97 @@
+name: XCI NCA Offset Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install archive tools
+        run: brew install unar 7zip
+
+      - name: Download and inspect XCI offsets
+        env:
+          GAME_SRC: ${{ secrets.Game }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/xci-check"
+          REPORT="$RUNNER_TEMP/nca-offsets.txt"
+          mkdir -p "$WORK/parts" "$WORK/out"
+
+          idx=0
+          for url in $(printf '%s\n' "$GAME_SRC" | tr ', ' '\n\n' | sed '/^$/d'); do
+            idx=$((idx + 1))
+            curl --fail --location --retry 3 --output "$WORK/parts/part_${idx}.bin" "$url"
+          done
+
+          cat "$WORK/parts"/part_*.bin > "$WORK/game.download"
+          sig="$(head -c 8 "$WORK/game.download" | LC_ALL=C tr -dc '[:print:]')"
+          if [[ "$sig" == Rar!* ]]; then
+            7zz x -y -o"$WORK/out" "$WORK/game.download"
+            XCI_PATH="$(find "$WORK/out" -type f \( -iname '*.xci' -o -iname '*.xcz' \) | head -n 1)"
+          else
+            XCI_PATH="$WORK/game.download"
+          fi
+
+          python - "$XCI_PATH" <<'PY' 2>&1 | tee "$REPORT"
+          import struct, sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          size = p.stat().st_size
+          print(f"File: {p.name} | Size: {size:,} bytes")
+
+          def read_hfs0(f, base):
+              f.seek(base)
+              hdr = f.read(0x10)
+              if hdr[:4] != b"HFS0":
+                  raise SystemExit(f"Expected HFS0 at {hex(base)}, got {hdr[:4]!r}")
+              count, str_sz = struct.unpack_from("<II", hdr, 4)
+              table_end = base + 0x10 + count * 0x40 + str_sz
+              f.seek(base + 0x10)
+              entries = f.read(count * 0x40)
+              strings = f.read(str_sz)
+              out = []
+              for i in range(count):
+                  off, sz, name_off = struct.unpack_from("<QQI", entries, i * 0x40)
+                  end_idx = strings.find(b"\0", name_off)
+                  name = strings[name_off:end_idx if end_idx >= 0 else len(strings)].decode(errors="replace")
+                  abs_off = table_end + off
+                  out.append((name, abs_off, sz, abs_off + sz))
+              return out
+
+          with p.open("rb") as f:
+              f.seek(0x130)
+              root_off, _ = struct.unpack("<QQ", f.read(16))
+              parts = read_hfs0(f, root_off)
+              sec = next((x for x in parts if x[0] == "secure"), None)
+              if not sec:
+                  raise SystemExit("No secure partition in root HFS0")
+              print(f"secure partition: off={sec[1]:,} sz={sec[2]:,} end={sec[3]:,} delta_vs_eof={sec[3] - size}")
+              ncas = read_hfs0(f, sec[1])
+              max_end = 0
+              bad = 0
+              for name, off, sz, end in sorted(ncas, key=lambda r: r[3]):
+                  ok = end <= size
+                  if not ok:
+                      bad += 1
+                  max_end = max(max_end, end)
+                  print(f"  {name}: off={off:,} sz={sz:,} end={end:,} fits={ok}")
+              print(f"Max NCA end: {max_end:,} | EOF: {size:,} | Trailing bytes after last NCA: {size - max_end:,} | Out-of-bounds NCAs: {bad}")
+          PY
+
+      - name: Upload NCA offset report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: XCI-NCA-Offsets
+          path: ${{ runner.temp }}/nca-offsets.txt
+          if-no-files-found: warn
+          retention-days: 7
