@@ -251,8 +251,7 @@ jobs:
 
       - name: Download game files and decode keys
         env:
-          GAME_1: ${{ secrets.Game_1 }}
-          GAME_2: ${{ secrets.Game_2 }}
+          GAME_SRC: ${{ secrets.Game }}
           UPDATE_SRC: ${{ secrets.Update }}
           DLC_SRC: ${{ secrets.DLC }}
           KEYS_BASE64: ${{ secrets.Keys }}
@@ -374,30 +373,13 @@ jobs:
             fi
           }
 
-          GAME_MANIFEST="$PARTS_DIR/game.manifest"
-          : > "$GAME_MANIFEST"
-
-          HAS_GAME_1=false
-          HAS_GAME_2=false
-
-          if [[ -n "${GAME_1//[:space:]/}" ]]; then
-            download_secret_parts "Game_1" "$GAME_1" "game1" "$PARTS_DIR/game1.manifest"
-            cat "$PARTS_DIR/game1.manifest" >> "$GAME_MANIFEST"
-            HAS_GAME_1=true
-          fi
-
-          if [[ -n "${GAME_2//[:space:]/}" ]]; then
-            download_secret_parts "Game_2" "$GAME_2" "game2" "$PARTS_DIR/game2.manifest"
-            cat "$PARTS_DIR/game2.manifest" >> "$GAME_MANIFEST"
-            HAS_GAME_2=true
-          fi
-
-          if [[ "$HAS_GAME_1" == false && "$HAS_GAME_2" == false ]]; then
-            echo "::error::Both Game_1 and Game_2 secrets are empty."
+          if [[ -z "${GAME_SRC//[:space:]/}" ]]; then
+            echo "::error::Game secret is empty."
             exit 1
           fi
 
-          assemble_parts "$GAME_MANIFEST" "$WORK/game.download"
+          download_secret_parts "Game" "$GAME_SRC" "game" "$PARTS_DIR/game.manifest"
+          assemble_parts "$PARTS_DIR/game.manifest" "$WORK/game.download"
           echo "Combined base game size: $(stat -f%z "$WORK/game.download") bytes"
           file "$WORK/game.download" || true
 
@@ -591,9 +573,8 @@ jobs:
 
                   if not extracted_ok and label == "game":
                       parts_dir = work / "parts"
-                      ordered_parts = (
-                          sorted(p for p in parts_dir.glob("game1_*") if p.is_file())
-                          + sorted(p for p in parts_dir.glob("game2_*") if p.is_file())
+                      ordered_parts = sorted(
+                          p for p in parts_dir.glob("game_*") if p.is_file()
                       )
                       if len(ordered_parts) >= 2:
                           vol_dir = work / "volumes-game"
