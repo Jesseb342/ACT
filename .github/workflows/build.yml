@@ -701,28 +701,22 @@ jobs:
           test -s "$WORK/prod.keys"
 
       # ================================================
-      # CONVERT XCI / XCZ TO NSP BEFORE IPA BUILD
+      # PAD SHORT XCI CONTAINERS TO SECURE BOUNDARY
       # ================================================
 
-      - name: Convert XCI/XCZ packages to NSP
+      - name: Pad short XCI containers to secure boundary
         shell: bash
         run: |
           set -euo pipefail
 
-          WORK="$RUNNER_TEMP/nxnative"
           GAME_DIR="$RUNNER_TEMP/GameFiles"
-          TMP_XCI_WORK="$WORK/xci-convert"
 
-          python - "$GAME_DIR" "$WORK/prod.keys" "$TMP_XCI_WORK" <<'PY'
-          import shutil
+          python - "$GAME_DIR" <<'PY'
           import struct
-          import subprocess
           import sys
           from pathlib import Path
 
           game_dir = Path(sys.argv[1])
-          keys_path = Path(sys.argv[2])
-          tmp_work = Path(sys.argv[3])
 
           xci_files = sorted(
               p for p in game_dir.iterdir()
@@ -730,7 +724,7 @@ jobs:
           )
 
           if not xci_files:
-              print("No XCI/XCZ files found; skipping NSP conversion.")
+              print("No XCI/XCZ files found; skipping padding check.")
               raise SystemExit(0)
 
           def parse_hfs0(f, base_offset, file_size):
@@ -757,92 +751,17 @@ jobs:
                   files.append((name, abs_offset, size))
               return files
 
-          def build_pfs0_from_files(entries, out_nsp):
-              str_chunks = []
-              str_offsets = []
-              cur = 0
-              for name, _, _, _ in entries:
-                  raw = name.encode("utf-8") + b"\0"
-                  str_offsets.append(cur)
-                  str_chunks.append(raw)
-                  cur += len(raw)
-              str_table = b"".join(str_chunks)
-
-              data_cursor = 0
-              file_table = bytearray()
-              for idx, (_, _, _, size) in enumerate(entries):
-                  file_table += struct.pack("<QQII", data_cursor, size, str_offsets[idx], 0)
-                  data_cursor += size
-
-              header = struct.pack("<4sII", b"PFS0", len(entries), len(str_table)) + file_table + str_table
-
-              with out_nsp.open("wb") as dst:
-                  dst.write(header)
-                  for name, src_file, offset, size in entries:
-                      with src_file.open("rb") as src:
-                          src.seek(offset)
-                          remaining = size
-                          chunk_size = 4 * 1024 * 1024
-                          while remaining > 0:
-                              buf = src.read(min(chunk_size, remaining))
-                              if not buf:
-                                  raise RuntimeError(
-                                      f"Truncated while packing {name} into NSP "
-                                      f"({remaining} bytes remaining)"
-                                  )
-                              dst.write(buf)
-                              remaining -= len(buf)
-
-          hactool = shutil.which("hactool")
-          headroom_bytes = 2 * 1024 * 1024 * 1024
-
           for xci in xci_files:
-              size = xci.stat().st_size
-              out_nsp = game_dir / f"{xci.stem}.nsp"
-              print(f"Converting {xci.name} ({size:,} bytes) -> {out_nsp.name}")
-
               if xci.suffix.lower() == ".xcz":
                   raise SystemExit(
-                      f"Compressed {xci.name} (.xcz) cannot be repacked directly without NSZ/XCZ decompression."
+                      f"Compressed {xci.name} (.xcz) cannot be padded in place."
                   )
 
-              required_bytes = (size * 2 + headroom_bytes) if hactool else (size + headroom_bytes)
-              usage = shutil.disk_usage(game_dir)
-              if usage.free < required_bytes:
-                  raise SystemExit(
-                      f"::error::Insufficient free disk space for XCI-to-NSP conversion of {xci.name}: "
-                      f"need ~{required_bytes / (1024**3):.2f} GiB free, only {usage.free / (1024**3):.2f} GiB available."
-                  )
-
-              if hactool:
-                  extract_dir = tmp_work / xci.stem
-                  shutil.rmtree(extract_dir, ignore_errors=True)
-                  extract_dir.mkdir(parents=True, exist_ok=True)
-                  res = subprocess.run(
-                      [
-                          hactool,
-                          "-k", str(keys_path),
-                          "-t", "xci",
-                          "--securedir", str(extract_dir),
-                          str(xci),
-                      ],
-                      check=False,
-                  )
-                  nca_files = sorted(extract_dir.rglob("*.nca"))
-                  if res.returncode == 0 and nca_files:
-                      entries = [
-                          (p.name, p, 0, p.stat().st_size)
-                          for p in nca_files
-                      ]
-                      build_pfs0_from_files(entries, out_nsp)
-                      xci.unlink()
-                      print(f"Converted via hactool -> {out_nsp.name} ({out_nsp.stat().st_size:,} bytes)")
-                      continue
-
-              with xci.open("rb") as f:
+              size = xci.stat().st_size
+              with xci.open("r+b") as f:
                   f.seek(0x130)
-                  hfs0_offset, hfs0_size = struct.unpack("<QQ", f.read(16))
-                  root_entries = parse_hfs0(f, hfs0_offset, size)
+                  root_off, _ = struct.unpack("<QQ", f.read(16))
+                  root_entries = parse_hfs0(f, root_off, size)
                   secure_part = next(
                       (item for item in root_entries if item[0] == "secure"),
                       None,
@@ -850,32 +769,32 @@ jobs:
                   if secure_part is None:
                       raise SystemExit(f"No 'secure' partition found in {xci.name}")
 
-                  _, sec_offset, sec_size = secure_part
-                  sec_end = sec_offset + sec_size
-                  if sec_end > size:
-                      raise SystemExit(
-                          f"XCI secure partition exceeds container size ({sec_end} > {size}) "
-                          f"in {xci.name}. Re-dump or repair the XCI before NSP conversion."
-                      )
+                  _, sec_off, sec_size = secure_part
+                  sec_end = sec_off + sec_size
+                  if sec_end <= size:
+                      print(f"{xci.name}: already covers secure end ({sec_end} <= {size}); no padding needed.")
+                      continue
 
-                  sec_entries = parse_hfs0(f, sec_offset, size)
-                  entries = [
-                      (name, xci, off, sz)
+                  sec_entries = parse_hfs0(f, sec_off, size)
+                  out_of_bounds = [
+                      (name, off + sz)
                       for name, off, sz in sec_entries
-                      if off + sz <= size
+                      if off + sz > size
                   ]
-                  if len(entries) != len(sec_entries):
+                  if out_of_bounds:
                       raise SystemExit(
-                          f"One or more NCAs inside {xci.name} extend past EOF ({size} bytes)."
+                          f"Refusing to pad {xci.name}: NCA(s) extend past EOF ({size}): {out_of_bounds}"
                       )
 
-                  build_pfs0_from_files(entries, out_nsp)
+                  pad_bytes = sec_end - size
+                  f.seek(0, 2)
+                  f.write(b"\x00" * pad_bytes)
 
-              xci.unlink()
-              print(f"Converted -> {out_nsp.name} ({out_nsp.stat().st_size:,} bytes)")
+              print(
+                  f"Padded {xci.name} with {pad_bytes} zero byte(s) "
+                  f"({size:,} -> {xci.stat().st_size:,} bytes)"
+              )
           PY
-
-          rm -rf "$TMP_XCI_WORK"
 
       # ================================================
       # RECLAIM RUNNER DISK SPACE
@@ -909,7 +828,6 @@ jobs:
             "$WORK/extracted-game" \
             "$WORK/extracted-update" \
             "$WORK/extracted-dlc" \
-            "$WORK/xci-convert" \
             "$WORK/game.download" \
             "$WORK/update.download" \
             "$WORK/dlc.download"
