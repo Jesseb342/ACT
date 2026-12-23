@@ -1,0 +1,138 @@
+name: Verify Game Secret Direct Download
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe-game-url:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Probe URL and download first 100 MB
+        env:
+          GAME_URL: ${{ secrets.Game }}
+        run: |
+          set -euo pipefail
+
+          LOG_DIR="$RUNNER_TEMP/url-probe"
+          mkdir -p "$LOG_DIR"
+          LOG_FILE="$LOG_DIR/game-download-check.log"
+          SAMPLE_FILE="$LOG_DIR/sample-100mb.bin"
+          HEADERS_FILE="$LOG_DIR/headers.txt"
+          MAX_BYTES=104857600 # 100 MiB / 100 MB decimal cap check below
+
+          {
+            echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner_os=${RUNNER_OS:-unknown}"
+          } > "$LOG_FILE"
+
+          if [ -z "${GAME_URL:-}" ]; then
+            echo "RESULT=FAIL reason=empty_secret_Game" >> "$LOG_FILE"
+            echo "::error::secrets.Game is empty."
+            exit 1
+          fi
+
+          # Redact query string when logging the URL
+          SAFE_URL="${GAME_URL%%\?*}"
+          echo "target_url_base=$SAFE_URL" >> "$LOG_FILE"
+
+          if ! [[ "$GAME_URL" =~ ^https?:// ]]; then
+            echo "RESULT=FAIL reason=invalid_scheme" >> "$LOG_FILE"
+            echo "::error::secrets.Game must start with http:// or https://"
+            exit 1
+          fi
+
+          # Step 1: Try HEAD first to inspect status, redirects, Content-Type, Accept-Ranges, Content-Length
+          set +e
+          curl -fsSLI --max-time 30 -D "$HEADERS_FILE" -o /dev/null "$GAME_URL"
+          HEAD_RC=$?
+          set -e
+          echo "head_rc=$HEAD_RC" >> "$LOG_FILE"
+
+          # Step 2: Fallback range-0 probe if host rejects HEAD (405/403)
+          if [ "$HEAD_RC" -ne 0 ]; then
+            curl -fsSL --max-time 30 -r 0-0 -D "$HEADERS_FILE" -o /dev/null "$GAME_URL"
+            RANGE_PROBE_RC=$?
+            echo "range_probe_rc=$RANGE_PROBE_RC" >> "$LOG_FILE"
+            if [ "$RANGE_PROBE_RC" -ne 0 ]; then
+              echo "RESULT=FAIL reason=unreachable_or_blocked" >> "$LOG_FILE"
+              echo "::error::URL failed both HEAD and 1-byte range probe."
+              exit 1
+            fi
+          fi
+
+          # Extract key response headers (case-insensitive)
+          FINAL_STATUS=$(grep -iE '^HTTP/' "$HEADERS_FILE" | tail -n 1 | tr -d '\r' || true)
+          CONTENT_TYPE=$(grep -iE '^content-type:' "$HEADERS_FILE" | tail -n 1 | tr -d '\r' || true)
+          CONTENT_LENGTH=$(grep -iE '^content-length:' "$HEADERS_FILE" | tail -n 1 | tr -d '\r' || true)
+          ACCEPT_RANGES=$(grep -iE '^accept-ranges:' "$HEADERS_FILE" | tail -n 1 | tr -d '\r' || true)
+          CONTENT_DISP=$(grep -iE '^content-disposition:' "$HEADERS_FILE" | tail -n 1 | tr -d '\r' || true)
+
+          {
+            echo "final_status=${FINAL_STATUS:-unknown}"
+            echo "${CONTENT_TYPE:-content-type: unknown}"
+            echo "${CONTENT_LENGTH:-content-length: unknown}"
+            echo "${ACCEPT_RANGES:-accept-ranges: unknown}"
+            echo "${CONTENT_DISP:-content-disposition: none}"
+          } >> "$LOG_FILE"
+
+          # Guard against HTML login/captcha/preview pages pretending to be a download
+          if echo "${CONTENT_TYPE:-}" | grep -qiE 'text/html|application/xhtml'; then
+            echo "RESULT=FAIL reason=html_response_not_direct_file" >> "$LOG_FILE"
+            echo "::error::Host returned HTML (${CONTENT_TYPE}); likely a landing/login page rather than a direct file."
+            exit 1
+          fi
+
+          # Step 3: Download ONLY the first 100,000,000 bytes (100 MB) and stop immediately
+          # --range requests bytes 0..99999999; Python enforces a hard byte ceiling even if
+          # a host ignores Range headers and streams the whole file.
+          set +e
+          curl -fsSL --max-time 120 --range 0-99999999 "$GAME_URL" | python3 -c '
+import sys, os
+limit = 100_000_000
+out_path = sys.argv[1]
+written = 0
+with open(out_path, "wb") as out:
+    while written < limit:
+        chunk = sys.stdin.buffer.read(min(65536, limit - written))
+        if not chunk:
+            break
+        out.write(chunk)
+        written += len(chunk)
+print(f"downloaded_bytes={written}")
+' "$SAMPLE_FILE" > "$LOG_DIR/download_stats.txt"
+          DL_RC=$?
+          set -e
+
+          DOWNLOADED_BYTES=$(wc -c < "$SAMPLE_FILE" 2>/dev/null || echo 0)
+          echo "curl_pipe_rc=$DL_RC" >> "$LOG_FILE"
+          echo "downloaded_bytes=$DOWNLOADED_BYTES" >> "$LOG_FILE"
+
+          # Check magic bytes of the partial download to catch HTML error pages after redirects
+          MAGIC_HEX=$(xxd -p -l 16 "$SAMPLE_FILE" 2>/dev/null || true)
+          echo "magic_hex_16=${MAGIC_HEX:-none}" >> "$LOG_FILE"
+          if head -c 64 "$SAMPLE_FILE" | grep -qiE '<!doctype html|<html'; then
+            echo "RESULT=FAIL reason=html_payload_in_body" >> "$LOG_FILE"
+            echo "::error::Downloaded payload starts with HTML."
+            exit 1
+          fi
+
+          if [ "$DOWNLOADED_BYTES" -gt 0 ]; then
+            echo "RESULT=PASS direct_download_verified" >> "$LOG_FILE"
+            echo "Verified direct download (${DOWNLOADED_BYTES} bytes sampled, capped at 100,000,000 bytes)."
+          else
+            echo "RESULT=FAIL reason=zero_bytes" >> "$LOG_FILE"
+            echo "::error::No bytes downloaded."
+            exit 1
+          fi
+
+      - name: Upload verification log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-url-verification-log-${{ github.run_id }}
+          path: ${{ runner.temp }}/url-probe/game-download-check.log
+          if-no-files-found: ignore
