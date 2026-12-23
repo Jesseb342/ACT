@@ -34,14 +34,14 @@ jobs:
 
       - name: Prepare workspace and decode base64 keys
         env:
-          KEYS_B64: ${{ secrets.KEYS_B64 }}
+          KEYS_B64: ${{ secrets.Keys }}
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/s2arm_work"
           mkdir -p "$WORK/keys" "$WORK/games" "$WORK/out"
 
           if [ -z "${KEYS_B64:-}" ]; then
-            echo "::error::secrets.KEYS_B64 is empty."
+            echo "::error::secrets.Keys is empty."
             exit 1
           fi
 
