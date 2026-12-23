@@ -75,24 +75,20 @@ jobs:
 
           ls -lh "$WORK/games"
 
-      - name: Inspect S2Arm CLI and pack directory
+      - name: Inspect pack/ipa.sh, pack/pack.py, and ue_pak.py (read-only)
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/s2arm_work"
-          LOG="$WORK/inspect.log"
+          LOG="$WORK/pack-inspect.log"
           S2ARM_DIR="$GITHUB_WORKSPACE/s2arm"
 
           {
-            echo "=== s2armctl.py --help ==="
-            python3 "$S2ARM_DIR/launchers/macos/s2armctl.py" --help || true
-            echo "=== pack/ contents ==="
-            ls -la "$S2ARM_DIR/pack" | sed -n '1,100p' || true
-            echo "=== Candidate scripts/builders (excluding .git and tests) ==="
-            find "$S2ARM_DIR" \
-              \( -path "*/.git" -o -path "*/.git/*" -o -iname "*test*" -o -path "*/tests/*" \) -prune -o \
-              \( -iname "*pack*" -o -iname "*s2arm*" -o -iname "*build*" -o -iname "*ios*" -o -iname "*darwin*" -o -iname "*macos*" \) \
-              -type f -print | sort | sed -n '1,200p'
-            python3 --version || true
+            echo "=== pack/ipa.sh (header & usage) ==="
+            sed -n '1,120p' "$S2ARM_DIR/pack/ipa.sh" || true
+            echo "=== pack/pack.py (header & argparse) ==="
+            sed -n '1,140p' "$S2ARM_DIR/pack/pack.py" || true
+            echo "=== pack/ue_pak.py (CLI/arg markers) ==="
+            grep -nE 'argparse|add_argument|sys\.argv|def main|if __name__' "$S2ARM_DIR/pack/ue_pak.py" | head -n 60 || true
           } | tee "$LOG"
 
       - name: Run S2Arm conversion (guarded)
@@ -104,7 +100,7 @@ jobs:
           set -euo pipefail
           LOG="$S2ARM_WORK/build.log"
           if [ -z "${PACK_ENTRYPOINT:-}" ]; then
-            echo "::notice::No pack_entrypoint provided; stopping after inspection so you can check s2armctl.py flags first." | tee "$LOG"
+            echo "::notice::No pack_entrypoint provided; stopping after pack inspection." | tee "$LOG"
             exit 0
           fi
 
