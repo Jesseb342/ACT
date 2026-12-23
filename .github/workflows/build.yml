@@ -78,7 +78,14 @@ jobs:
       - name: Discover S2Arm pack/CLI entrypoints
         run: |
           set -euo pipefail
-          find "$GITHUB_WORKSPACE/s2arm" -maxdepth 4 \( -path "*/pack/*" -o -iname "*s2arm*" -o -name "*.py" -o -name "*.sh" \) | sort | head -n 200
+          S2ARM_DIR="$GITHUB_WORKSPACE/s2arm"
+          echo "=== Top-level directories ==="
+          ls -la "$S2ARM_DIR"
+          echo "=== Candidate scripts/builders (excluding .git and tests) ==="
+          find "$S2ARM_DIR" \
+            \( -path "*/.git" -o -path "*/.git/*" -o -iname "*test*" -o -path "*/tests/*" \) -prune -o \
+            \( -iname "*pack*" -o -iname "*s2arm*" -o -iname "*build*" -o -iname "*ios*" -o -iname "*darwin*" -o -iname "*macos*" \) \
+            -type f -print | sort | sed -n '1,200p'
           python3 --version || true
 
       - name: Run S2Arm conversion (guarded)
