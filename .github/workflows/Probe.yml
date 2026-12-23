@@ -1,3 +1,4 @@
+
 name: Verify Game Secret Direct Download
 
 on:
@@ -10,15 +11,18 @@ jobs:
   probe-game-url:
     runs-on: macos-latest
     timeout-minutes: 15
+
     steps:
       - name: Probe URL and download first 100 MB
         env:
           GAME_URL: ${{ secrets.Game }}
+        shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           LOG_DIR="$RUNNER_TEMP/url-probe"
           mkdir -p "$LOG_DIR"
+
           LOG_FILE="$LOG_DIR/game-download-check.log"
           SAMPLE_FILE="$LOG_DIR/sample-100mb.bin"
           HEADERS_FILE="$LOG_DIR/headers.txt"
@@ -37,31 +41,46 @@ jobs:
           echo "target_url_base=$SAFE_URL" >> "$LOG_FILE"
 
           case "$GAME_URL" in
-            http://* | https://*) ;;
+            http://*|https://*) ;;
             *)
               echo "RESULT=FAIL reason=invalid_scheme" >> "$LOG_FILE"
-              echo "::error::secrets.Game must start with http:// or https://"
+              echo "::error::Game secret must start with http:// or https://"
               exit 1
               ;;
           esac
 
-          set +e
-          curl -fsSLI --max-time 30 -D "$HEADERS_FILE" -o /dev/null "$GAME_URL"
+          # First attempt: HTTP HEAD request.
+          curl -fsSLI \
+            --max-time 30 \
+            -D "$HEADERS_FILE" \
+            -o /dev/null \
+            "$GAME_URL"
+
           HEAD_RC=$?
-          set -e
           echo "head_rc=$HEAD_RC" >> "$LOG_FILE"
 
+          # Fallback: request a single byte.
           if [ "$HEAD_RC" -ne 0 ]; then
-            curl -fsSL --max-time 30 -r 0-0 -D "$HEADERS_FILE" -o /dev/null "$GAME_URL"
+            set +e
+            curl -fsSL \
+              --max-time 30 \
+              -r 0-0 \
+              -D "$HEADERS_FILE" \
+              -o /dev/null \
+              "$GAME_URL"
             RANGE_PROBE_RC=$?
+            set -e
+
             echo "range_probe_rc=$RANGE_PROBE_RC" >> "$LOG_FILE"
+
             if [ "$RANGE_PROBE_RC" -ne 0 ]; then
               echo "RESULT=FAIL reason=unreachable_or_blocked" >> "$LOG_FILE"
-              echo "::error::URL failed both HEAD and 1-byte range probe."
+              echo "::error::URL failed both HEAD and range probes."
               exit 1
             fi
           fi
 
+          # Record response headers.
           FINAL_STATUS=$(grep -iE '^HTTP/' "$HEADERS_FILE" | tail -n 1 | tr -d '\r' || true)
           CONTENT_TYPE=$(grep -iE '^content-type:' "$HEADERS_FILE" | tail -n 1 | tr -d '\r' || true)
           CONTENT_LENGTH=$(grep -iE '^content-length:' "$HEADERS_FILE" | tail -n 1 | tr -d '\r' || true)
@@ -76,36 +95,51 @@ jobs:
             echo "${CONTENT_DISP:-content-disposition: none}"
           } >> "$LOG_FILE"
 
+          # Reject HTML responses.
           if echo "${CONTENT_TYPE:-}" | grep -qiE 'text/html|application/xhtml'; then
             echo "RESULT=FAIL reason=html_response_not_direct_file" >> "$LOG_FILE"
-            echo "::error::Host returned HTML (${CONTENT_TYPE}); likely a landing/login page rather than a direct file."
+            echo "::error::Host returned HTML instead of a direct file."
             exit 1
           fi
 
+          # Download at most 100 MB.
           set +e
-          curl -fsSL --max-time 120 --range 0-99999999 "$GAME_URL" | python3 -c '
-import sys
-limit = 100_000_000
-out_path = sys.argv[1]
-written = 0
-with open(out_path, "wb") as out:
-    while written < limit:
-        chunk = sys.stdin.buffer.read(min(65536, limit - written))
-        if not chunk:
-            break
-        out.write(chunk)
-        written += len(chunk)
-print(f"downloaded_bytes={written}")
-' "$SAMPLE_FILE" > "$LOG_DIR/download_stats.txt"
+          curl -fsSL \
+            --max-time 180 \
+            --range 0-99999999 \
+            "$GAME_URL" |
+            python3 -c '
+          import sys
+
+          limit = 100_000_000
+          path = sys.argv[1]
+          written = 0
+
+          with open(path, "wb") as output:
+              while written < limit:
+                  chunk = sys.stdin.buffer.read(
+                      min(65536, limit - written)
+                  )
+                  if not chunk:
+                      break
+                  output.write(chunk)
+                  written += len(chunk)
+
+          print(f"downloaded_bytes={written}")
+          ' "$SAMPLE_FILE" > "$LOG_DIR/download_stats.txt"
+
           DL_RC=$?
           set -e
 
           DOWNLOADED_BYTES=$(wc -c < "$SAMPLE_FILE" 2>/dev/null || echo 0)
+
           echo "curl_pipe_rc=$DL_RC" >> "$LOG_FILE"
           echo "downloaded_bytes=$DOWNLOADED_BYTES" >> "$LOG_FILE"
 
           MAGIC_HEX=$(od -An -tx1 -N 16 "$SAMPLE_FILE" 2>/dev/null | tr -d ' \n' || true)
           echo "magic_hex_16=${MAGIC_HEX:-none}" >> "$LOG_FILE"
+
+          # Reject HTML in the downloaded payload.
           if head -c 64 "$SAMPLE_FILE" | grep -qiE '<!doctype html|<html'; then
             echo "RESULT=FAIL reason=html_payload_in_body" >> "$LOG_FILE"
             echo "::error::Downloaded payload starts with HTML."
@@ -114,7 +148,7 @@ print(f"downloaded_bytes={written}")
 
           if [ "$DOWNLOADED_BYTES" -gt 0 ]; then
             echo "RESULT=PASS direct_download_verified" >> "$LOG_FILE"
-            echo "Verified direct download (${DOWNLOADED_BYTES} bytes sampled, capped at 100,000,000 bytes)."
+            echo "Verified direct download: $DOWNLOADED_BYTES bytes sampled."
           else
             echo "RESULT=FAIL reason=zero_bytes" >> "$LOG_FILE"
             echo "::error::No bytes downloaded."
